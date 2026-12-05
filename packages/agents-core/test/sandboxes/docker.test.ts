@@ -11,6 +11,15 @@ import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { afterEach, describe, expect, it } from 'vitest';
+import { RunContext } from '../../src';
+import { shell as shellCapability } from '../../src/sandbox';
+import {
+  setTraceProcessors,
+  setTracingDisabled,
+  withTrace,
+  type Span,
+  type TracingProcessor,
+} from '../../src/tracing';
 import {
   DockerSandboxClient,
   InMemoryRemoteSnapshotStore,
@@ -94,24 +103,59 @@ describe('DockerSandboxClient', () => {
       });
       const session = await client.create(new Manifest());
       cleanupContainerIds.add(session.state.containerId);
+      const [execCommand] = shellCapability().bind(session).tools() as any[];
+      const ended: Span<any>[] = [];
+      const processor: TracingProcessor = {
+        onTraceStart: async () => {},
+        onTraceEnd: async () => {},
+        onSpanStart: async () => {},
+        onSpanEnd: async (span) => {
+          ended.push(span);
+        },
+        shutdown: async () => {},
+        forceFlush: async () => {},
+      };
+      setTraceProcessors([processor]);
+      setTracingDisabled(false);
 
-      for (const tty of [false, true]) {
-        for (const [cmd, shell] of [
-          ['exit 127', '/bin/sh'],
-          ['true', '/missing/sh'],
-        ]) {
-          const exitCodes: number[] = [];
-          const output = await session.execCommand({
-            cmd,
-            shell,
-            login: false,
-            tty,
-            yieldTimeMs: 10_000,
-            onExit: (exitCode) => exitCodes.push(exitCode),
-          });
-          expect(output).toContain('Process exited with code 127');
-          expect(exitCodes).toEqual([]);
+      try {
+        for (const tty of [false, true]) {
+          for (const [cmd, shell] of [
+            ['exit 127', '/bin/sh'],
+            ['true', '/missing/sh'],
+          ]) {
+            const output = await withTrace(
+              'docker exit codes',
+              async () =>
+                await execCommand.invoke(
+                  new RunContext(),
+                  JSON.stringify({
+                    cmd,
+                    shell,
+                    login: false,
+                    tty,
+                    yield_time_ms: 10_000,
+                  }),
+                ),
+            );
+            expect(output).toContain('Process exited with code 127');
+          }
         }
+        const execSpans = ended
+          .map((span) => span.spanData)
+          .filter(
+            (data) => data.type === 'custom' && data.name === 'sandbox.exec',
+          );
+        expect(execSpans).toHaveLength(4);
+        expect(execSpans.map((data) => data.data.exit_code)).toEqual([
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+        ]);
+      } finally {
+        setTracingDisabled(true);
+        setTraceProcessors([]);
       }
     },
     DOCKER_TEST_TIMEOUT_MS,

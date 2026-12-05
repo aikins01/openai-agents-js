@@ -3,8 +3,6 @@ import { UserError } from '../../errors';
 import { tool, type Tool, type ToolCallDetails } from '../../tool';
 import type { ExecCommandArgs, WriteStdinArgs } from '../session';
 import { withSandboxSpan } from '../runtime/spans';
-import { NoopSpan, type Span } from '../../tracing';
-import type { CustomSpanData } from '../../tracing/spans';
 import {
   Capability,
   type ConfigureCapabilityTools,
@@ -123,9 +121,8 @@ class ShellCapability extends Capability {
               tty,
               run_as: this._runAs,
             },
-            async (span) =>
+            async () =>
               await session.execCommand!({
-                ...exitCodeRecorder(span),
                 cmd,
                 workdir: effectiveWorkdir,
                 shell,
@@ -193,9 +190,8 @@ class ShellCapability extends Capability {
               {
                 session_id,
               },
-              async (span) =>
+              async () =>
                 await session.writeStdin!({
-                  ...exitCodeRecorder(span),
                   sessionId: session_id,
                   chars,
                   yieldTimeMs: yield_time_ms,
@@ -219,28 +215,4 @@ export type Shell = ShellCapability;
 
 export function shell(args: ShellArgs = {}): Shell {
   return new ShellCapability(args);
-}
-
-/**
- * Asks the session to report the command's exit only when a span will keep it, so a run without
- * tracing starts commands exactly as before. A run with tracing disabled still has a span, a
- * `NoopSpan` that discards its data. The code goes under the same keys as
- * the Python SDK's `sandbox.exec` spans. A non-zero exit is not an error: `grep` exits 1 when
- * nothing matches.
- */
-function exitCodeRecorder(
-  span: Span<CustomSpanData> | undefined,
-): Pick<ExecCommandArgs, 'onExit'> {
-  if (!span || span instanceof NoopSpan) {
-    return {};
-  }
-  return {
-    onExit: (exitCode) => {
-      span.spanData.data = {
-        ...span.spanData.data,
-        exit_code: exitCode,
-        'process.exit.code': exitCode,
-      };
-    },
-  };
 }

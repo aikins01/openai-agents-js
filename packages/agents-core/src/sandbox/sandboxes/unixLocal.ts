@@ -103,6 +103,9 @@ import {
   formatExecResponse,
   truncateOutput,
 } from '../shared/output';
+import { getCurrentSpan, type Span } from '../../tracing';
+import type { CustomSpanData } from '../../tracing/spans';
+import { NOOP_TRACE_OR_SPAN_ID } from '../../tracing/utils';
 import {
   canReuseLocalSnapshotWorkspace,
   localSnapshotIsRestorable,
@@ -175,7 +178,8 @@ type ActiveProcess = {
   resolveOutputClosed: () => void;
 };
 
-type ObservedExit = { exitCode: number | null };
+/** `recorded` makes the exit go on one span even when several polls see it. */
+type ObservedExit = { exitCode: number | null; recorded: boolean };
 
 type UnixRunAsIdentity = {
   username: string;
@@ -278,7 +282,7 @@ export class UnixLocalSandboxSession<
     const start = Date.now();
     const cwd = this.resolveCommandWorkdir(args.workdir);
     const logicalCwd = this.logicalWorkdirForPath(args.workdir);
-    const observedExit: ObservedExit = { exitCode: null };
+    const observedExit: ObservedExit = { exitCode: null, recorded: false };
     const child = await this.spawnShellCommand(
       this.translateCommandInput(args.cmd),
       {
@@ -288,9 +292,10 @@ export class UnixLocalSandboxSession<
         login: args.login ?? true,
         runAs: args.runAs,
         tty: args.tty ?? false,
-        // Only commands without a TTY report their exit. A PTY command would need another pipe
-        // to its bridge, which can fail with EMFILE where the command alone would start (#2183).
-        ...(args.onExit && !args.tty
+        // Only commands without a TTY report their exit, and only when a span will keep it. A PTY
+        // command would need another pipe to its bridge, which can fail with EMFILE where the
+        // command alone would start (#2183).
+        ...(!args.tty && currentSandboxCommandSpan()
           ? {
               onCommandExit: (exitCode: number) => {
                 observedExit.exitCode = exitCode;
@@ -311,7 +316,7 @@ export class UnixLocalSandboxSession<
       );
       const processOutput = consumeActiveProcessOutput(activeProcess);
       if (activeProcess.done) {
-        reportObservedExit(activeProcess, args.onExit);
+        reportObservedExit(activeProcess);
         const output = truncateOutput(
           this.translateCommandOutput(processOutput.output),
           args.maxOutputTokens,
@@ -412,7 +417,7 @@ export class UnixLocalSandboxSession<
     );
     if (activeProcess.done) {
       this.activeProcesses.delete(args.sessionId);
-      reportObservedExit(activeProcess, args.onExit);
+      reportObservedExit(activeProcess);
       return formatExecResponse({
         output: output.text,
         wallTimeSeconds: elapsedSeconds(start),
@@ -1143,7 +1148,7 @@ export class UnixLocalSandboxSession<
       droppedStdoutChars: 0,
       droppedStderrChars: 0,
       exitCode: null,
-      observedExit: options.observedExit ?? { exitCode: null },
+      observedExit: options.observedExit ?? { exitCode: null, recorded: false },
       done: false,
       donePromise,
       resolveDone,
@@ -1786,12 +1791,19 @@ function signalToExitCode(signal: NodeJS.Signals | null): number {
   return 1;
 }
 
-function reportObservedExit(
-  activeProcess: ActiveProcess,
-  onExit: ((exitCode: number) => void) | undefined,
-): void {
-  if (activeProcess.observedExit.exitCode !== null) {
-    onExit?.(activeProcess.observedExit.exitCode);
+/**
+ * Records the exit on the current call's span. Polls that wait on the same process all see it
+ * finish; the first to get here records it, synchronously, so later ones skip.
+ */
+function reportObservedExit(activeProcess: ActiveProcess): void {
+  const observedExit = activeProcess.observedExit;
+  if (observedExit.exitCode === null || observedExit.recorded) {
+    return;
+  }
+  const span = currentSandboxCommandSpan();
+  if (span) {
+    observedExit.recorded = true;
+    recordSandboxExitCode(span, observedExit.exitCode);
   }
 }
 
@@ -1815,4 +1827,38 @@ function reportPipedCommandExit(
       onCommandExit(128 + osConstants.signals[signal]);
     }
   });
+}
+
+const COMMAND_SPAN_NAMES = new Set(['sandbox.exec', 'sandbox.write_stdin']);
+
+/**
+ * The shell tool's `sandbox.exec` or `sandbox.write_stdin` span for the current call, when it keeps
+ * data. Undefined with no trace, with tracing disabled (a no-op span), and outside those spans, so
+ * a session called some other way never writes to a caller's span. No-op spans are matched by id,
+ * as the tracing processor does, because another copy of this package can share the span context.
+ */
+function currentSandboxCommandSpan(): Span<CustomSpanData> | undefined {
+  const span = getCurrentSpan();
+  if (!span || span.spanId === NOOP_TRACE_OR_SPAN_ID) {
+    return undefined;
+  }
+  const spanData = span.spanData;
+  return spanData.type === 'custom' && COMMAND_SPAN_NAMES.has(spanData.name)
+    ? (span as Span<CustomSpanData>)
+    : undefined;
+}
+
+/**
+ * Records a command's exit status under the same keys as the Python SDK's `sandbox.exec` spans.
+ * A non-zero exit is not an error: `grep` exits 1 when nothing matches.
+ */
+function recordSandboxExitCode(
+  span: Span<CustomSpanData>,
+  exitCode: number,
+): void {
+  span.spanData.data = {
+    ...span.spanData.data,
+    exit_code: exitCode,
+    'process.exit.code': exitCode,
+  };
 }

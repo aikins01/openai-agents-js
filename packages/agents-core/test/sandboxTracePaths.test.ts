@@ -15,6 +15,7 @@ import { scriptedSandboxSession } from '../src/testing';
 import {
   setTraceProcessors,
   setTracingDisabled,
+  withCustomSpan,
   withTrace,
   type Span,
   type Trace,
@@ -158,9 +159,15 @@ describe('sandbox trace paths', () => {
   });
 
   it.each([
-    { tty: false, requested: ['undefined', 'undefined', 'function'] },
+    {
+      tty: false,
+      requested: ['undefined', 'undefined', 'function', 'undefined'],
+    },
     // Interactive launches never ask for a report, so they start as before with tracing on.
-    { tty: true, requested: ['undefined', 'undefined', 'undefined'] },
+    {
+      tty: true,
+      requested: ['undefined', 'undefined', 'undefined', 'undefined'],
+    },
   ])(
     'asks the local session for an exit report only when tracing is on (tty=$tty)',
     async ({ tty, requested }) => {
@@ -193,6 +200,20 @@ describe('sandbox trace paths', () => {
         await withTrace('sandbox exit codes', run);
         setTracingDisabled(false);
         await withTrace('sandbox exit codes', run);
+        // Other sandbox code runs commands inside its own spans; those spans keep their data as is.
+        await withTrace('sandbox exit codes', async () => {
+          await withCustomSpan(
+            async () =>
+              await session.execCommand({
+                cmd: 'exit 0',
+                shell: '/bin/sh',
+                login: false,
+                tty,
+                yieldTimeMs: 2_000,
+              }),
+            { data: { name: 'sandbox.memory', data: {} } },
+          );
+        });
 
         expect(
           spawnShellCommand.mock.calls.map(
@@ -286,4 +307,91 @@ describe('sandbox trace paths', () => {
       }
     },
   );
+
+  it.each([false, true])(
+    'passes only plain data to sessions with tracing on (tty=%s)',
+    async (tty) => {
+      setTraceProcessors([new RecordingProcessor()]);
+      setTracingDisabled(false);
+      // Adapters may clone, serialize, or forward their arguments, which fails on a function.
+      const session: any = {
+        execCommand: async (args: unknown) => {
+          structuredClone(args);
+          return 'Process exited with code 0\n';
+        },
+      };
+      const [execCommand] = shell().bind(session).tools() as any[];
+
+      const output = await withTrace(
+        'sandbox exit codes',
+        async () =>
+          await execCommand.invoke(
+            new RunContext(),
+            JSON.stringify({ cmd: 'true', tty, login: false }),
+          ),
+      );
+
+      expect(output).toContain('Process exited with code 0');
+    },
+  );
+
+  it('records an exit seen by two waiting polls on one span only', async () => {
+    const processor = new RecordingProcessor();
+    setTraceProcessors([processor]);
+    setTracingDisabled(false);
+    const rootDir = await mkdtemp(join(tmpdir(), 'agents-core-exit-code-'));
+
+    try {
+      const session = await new UnixLocalSandboxClient({
+        workspaceBaseDir: rootDir,
+      }).create(new Manifest());
+      const [execCommand, writeStdin] = shell().bind(session).tools() as any[];
+      const context = new RunContext();
+
+      const outputs = await withTrace('sandbox exit codes', async () => {
+        const started = await execCommand.invoke(
+          context,
+          JSON.stringify({
+            cmd: 'read a; exit 5',
+            shell: '/bin/sh',
+            login: false,
+            yield_time_ms: 100,
+          }),
+        );
+        const sessionId = Number(
+          started.match(/Process running with session ID (\d+)/)?.[1],
+        );
+        expect(sessionId).toBeGreaterThan(0);
+        // The first poll sends nothing and waits; the second sends the line that ends the
+        // command, so both are waiting when it exits.
+        return await Promise.all(
+          ['', 'x\n'].map(
+            async (chars) =>
+              await writeStdin.invoke(
+                context,
+                JSON.stringify({
+                  session_id: sessionId,
+                  chars,
+                  yield_time_ms: 10_000,
+                }),
+              ),
+          ),
+        );
+      });
+
+      for (const output of outputs) {
+        expect(output).toContain('Process exited with code 5\n');
+      }
+      const recorded = processor.spansEnded
+        .map((span) => span.spanData)
+        .filter(
+          (data) =>
+            data.type === 'custom' && data.name === 'sandbox.write_stdin',
+        )
+        .map((data) => data.data.exit_code);
+      expect(recorded.sort()).toEqual([5, undefined]);
+    } finally {
+      await rm(rootDir, { recursive: true, force: true });
+    }
+  });
 });
