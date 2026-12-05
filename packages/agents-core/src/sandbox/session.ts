@@ -63,6 +63,13 @@ export type ExecCommandArgs = {
   yieldTimeMs?: number;
   maxOutputTokens?: number;
   runAs?: string;
+  /**
+   * Called with the command's exit status by sessions that can attribute an exit to the command
+   * itself; other sessions never call it. The local sandbox reports exits only for commands started
+   * without a TTY. Never called for a command that is still running, never started, or whose
+   * session no longer exists.
+   */
+  onExit?: (exitCode: number) => void;
 };
 
 export type SandboxExecResult = {
@@ -80,6 +87,12 @@ export type WriteStdinArgs = {
   chars?: string;
   yieldTimeMs?: number;
   maxOutputTokens?: number;
+  /**
+   * Called with the command's exit status on the poll that sees the command exit, under the same
+   * conditions as `ExecCommandArgs.onExit`. The local sandbox reports an exit here only for a
+   * command whose `execCommand` also passed `onExit`.
+   */
+  onExit?: (exitCode: number) => void;
 };
 
 export type ViewImageArgs = {

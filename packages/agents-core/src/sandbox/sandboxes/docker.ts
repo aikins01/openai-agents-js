@@ -915,8 +915,12 @@ export class DockerSandboxSession extends UnixLocalSandboxSession<DockerSandboxS
       login: boolean;
       runAs?: string;
       tty?: boolean;
+      onCommandExit?: (exitCode: number) => void;
     },
   ): Promise<ChildProcessWithoutNullStreams> {
+    // `onCommandExit` is not wired: `docker exec` exits 127 both when the command does and when
+    // the shell is missing in the container, and 1 when the daemon rejects the exec, so its status
+    // cannot be attributed to the command.
     const { shellPath, flag } = resolveFallbackShellCommand({
       shell: args.shell,
       defaultShell: this.defaultShell,

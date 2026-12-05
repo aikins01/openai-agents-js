@@ -18,7 +18,7 @@ import {
   relative,
   resolve,
 } from 'node:path';
-import { tmpdir, userInfo } from 'node:os';
+import { constants as osConstants, tmpdir, userInfo } from 'node:os';
 import type {
   SandboxClient,
   SandboxClientOptions,
@@ -166,12 +166,16 @@ type ActiveProcess = {
   droppedStdoutChars: number;
   droppedStderrChars: number;
   exitCode: number | null;
+  /** The command's own exit status, set only when the command started and was seen to exit. */
+  observedExit: ObservedExit;
   done: boolean;
   donePromise: Promise<void>;
   resolveDone: () => void;
   outputClosedPromise: Promise<void>;
   resolveOutputClosed: () => void;
 };
+
+type ObservedExit = { exitCode: number | null };
 
 type UnixRunAsIdentity = {
   username: string;
@@ -274,6 +278,7 @@ export class UnixLocalSandboxSession<
     const start = Date.now();
     const cwd = this.resolveCommandWorkdir(args.workdir);
     const logicalCwd = this.logicalWorkdirForPath(args.workdir);
+    const observedExit: ObservedExit = { exitCode: null };
     const child = await this.spawnShellCommand(
       this.translateCommandInput(args.cmd),
       {
@@ -283,10 +288,20 @@ export class UnixLocalSandboxSession<
         login: args.login ?? true,
         runAs: args.runAs,
         tty: args.tty ?? false,
+        // Only commands without a TTY report their exit. A PTY command would need another pipe
+        // to its bridge, which can fail with EMFILE where the command alone would start (#2183).
+        ...(args.onExit && !args.tty
+          ? {
+              onCommandExit: (exitCode: number) => {
+                observedExit.exitCode = exitCode;
+              },
+            }
+          : {}),
       },
     );
     const activeProcess = this.trackChildProcess(child, {
       tty: args.tty ?? false,
+      observedExit,
     });
 
     if (!args.tty) {
@@ -296,6 +311,7 @@ export class UnixLocalSandboxSession<
       );
       const processOutput = consumeActiveProcessOutput(activeProcess);
       if (activeProcess.done) {
+        reportObservedExit(activeProcess, args.onExit);
         const output = truncateOutput(
           this.translateCommandOutput(processOutput.output),
           args.maxOutputTokens,
@@ -396,6 +412,7 @@ export class UnixLocalSandboxSession<
     );
     if (activeProcess.done) {
       this.activeProcesses.delete(args.sessionId);
+      reportObservedExit(activeProcess, args.onExit);
       return formatExecResponse({
         output: output.text,
         wallTimeSeconds: elapsedSeconds(start),
@@ -933,6 +950,7 @@ export class UnixLocalSandboxSession<
       login: boolean;
       runAs?: string;
       tty?: boolean;
+      onCommandExit?: (exitCode: number) => void;
     },
   ): Promise<ChildProcessWithoutNullStreams> {
     const { shellPath, flag } = resolveLocalShellCommand({
@@ -961,7 +979,7 @@ export class UnixLocalSandboxSession<
       });
     }
 
-    return spawn(shellPath, [flag, command], {
+    const child = spawn(shellPath, [flag, command], {
       cwd: args.cwd,
       env,
       ...(runAs
@@ -972,6 +990,8 @@ export class UnixLocalSandboxSession<
         : {}),
       stdio: 'pipe',
     });
+    reportPipedCommandExit(child, args.onCommandExit);
+    return child;
   }
 
   protected translateCommandInput(command: string): string {
@@ -1102,7 +1122,7 @@ export class UnixLocalSandboxSession<
 
   private trackChildProcess(
     child: ChildProcessWithoutNullStreams,
-    options: { tty?: boolean } = {},
+    options: { tty?: boolean; observedExit?: ObservedExit } = {},
   ): ActiveProcess {
     let resolveDone = () => {};
     const donePromise = new Promise<void>((resolve) => {
@@ -1123,6 +1143,7 @@ export class UnixLocalSandboxSession<
       droppedStdoutChars: 0,
       droppedStderrChars: 0,
       exitCode: null,
+      observedExit: options.observedExit ?? { exitCode: null },
       done: false,
       donePromise,
       resolveDone,
@@ -1763,4 +1784,35 @@ function signalToExitCode(signal: NodeJS.Signals | null): number {
     return 130;
   }
   return 1;
+}
+
+function reportObservedExit(
+  activeProcess: ActiveProcess,
+  onExit: ((exitCode: number) => void) | undefined,
+): void {
+  if (activeProcess.observedExit.exitCode !== null) {
+    onExit?.(activeProcess.observedExit.exitCode);
+  }
+}
+
+/**
+ * Reports the exit status of a shell that Node spawned directly; a shell killed by a signal
+ * reports 128 + the signal number, as the PTY bridge does. Node emits 'exit' only for a process
+ * that started, never after a spawn error (whose 'close' carries a negative errno), and before
+ * the session's 'close' listener marks the command done.
+ */
+function reportPipedCommandExit(
+  child: ChildProcessWithoutNullStreams,
+  onCommandExit: ((exitCode: number) => void) | undefined,
+): void {
+  if (!onCommandExit) {
+    return;
+  }
+  child.once('exit', (code, signal) => {
+    if (code !== null) {
+      onCommandExit(code);
+    } else if (signal) {
+      onCommandExit(128 + osConstants.signals[signal]);
+    }
+  });
 }

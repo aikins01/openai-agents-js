@@ -83,6 +83,41 @@ describe('DockerSandboxClient', () => {
   );
 
   itIfDocker(
+    'reports no exit code because docker exec cannot tell a failed start from a command exit',
+    async () => {
+      rootDir = await mkdtemp(
+        join(tmpdir(), 'agents-core-docker-sandbox-test-'),
+      );
+      const client = new DockerSandboxClient({
+        workspaceBaseDir: rootDir,
+        image: DOCKER_TEST_IMAGE,
+      });
+      const session = await client.create(new Manifest());
+      cleanupContainerIds.add(session.state.containerId);
+
+      for (const tty of [false, true]) {
+        for (const [cmd, shell] of [
+          ['exit 127', '/bin/sh'],
+          ['true', '/missing/sh'],
+        ]) {
+          const exitCodes: number[] = [];
+          const output = await session.execCommand({
+            cmd,
+            shell,
+            login: false,
+            tty,
+            yieldTimeMs: 10_000,
+            onExit: (exitCode) => exitCodes.push(exitCode),
+          });
+          expect(output).toContain('Process exited with code 127');
+          expect(exitCodes).toEqual([]);
+        }
+      }
+    },
+    DOCKER_TEST_TIMEOUT_MS,
+  );
+
+  itIfDocker(
     'runs workspace commands, apply_patch, view_image, interactive stdin, and restore via snapshot',
     async () => {
       rootDir = await mkdtemp(
